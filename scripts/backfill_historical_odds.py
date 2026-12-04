@@ -8,9 +8,9 @@ Flow
    Saved to OUT/events/YYYY-MM.json.
 2. /v3/historical/odds per finished event (eventId, bookmakers). Saved to OUT/odds/<eventId>.json.
 
-Raw odds go into OUT (a workflow artifact, not committed: the repository is public and the data comes from a
-paid-for provider). Only the list of event ids already fetched is committed, in PROGRESS, so the next run
-carries on where this one stopped.
+Raw odds go into OUT; the workflow commits them only encrypted (the repository is public), with the request log
+(no key in it) and PROGRESS, the list of event ids already fetched, so the next run carries on where this one
+stopped.
 
 Budget: at most HOURLY requests in any rolling hour (the nightly odds refresh uses up to 20 of the plan's 100),
 at most MAX_REQUESTS per run, and at most MAX_MINUTES of wall time.
