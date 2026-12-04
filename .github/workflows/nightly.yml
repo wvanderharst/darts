@@ -5,13 +5,27 @@ on:
     # 07:00 UTC — 3 AM Eastern during daylight saving, 2 AM in winter.
     # The only scheduled odds-provider refresh; visitors read saved snapshots.
     - cron: '0 7 * * *'
+  # Pushes to the backfill branch run only the historical backfill (never the odds refresh); a commit message
+  # containing [probe] makes it a two-request probe. The bot's own progress commits carry [skip ci].
+  push:
+    branches: [claude/historical-odds-backfill]
   workflow_dispatch:
+    inputs:
+      backfill_only:
+        description: "Skip the odds refresh; only run the historical backfill"
+        type: boolean
+        default: false
+      probe:
+        description: "Backfill probe: one events call and one odds call"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
   export:
+    if: ${{ github.event_name != 'push' && !inputs.backfill_only }}
     runs-on: ubuntu-latest
 
     steps:
@@ -84,3 +98,53 @@ jobs:
           fi
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Historical match odds (odds-api.io free historical endpoints), a few hundred requests a night until all darts
+  # events since December 2025 are fetched. Runs after the refresh above so the two never share the hourly limit at
+  # the same moment. Raw odds are committed only encrypted (public repository), with the request log and the
+  # progress file (event ids already fetched).
+  historical_backfill:
+    needs: export
+    if: ${{ always() && (needs.export.result == 'success' || needs.export.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install requests
+        run: pip install requests
+
+      - name: Backfill historical odds
+        env:
+          ODDS_API_IO_KEY: ${{ secrets.ODDS_API_IO_KEY }}
+        run: python scripts/backfill_historical_odds.py ${{ (inputs.probe || contains(github.event.head_commit.message, '[probe]')) && '--probe' || '' }}
+
+      - name: Encrypt raw odds
+        if: always()
+        run: |
+          # Raw odds are committed only in encrypted form (public repository): a random AES key per run, itself
+          # encrypted with scripts/backfill_pubkey.pem. Only the holder of the private key can read them.
+          [ -d historical_odds_out ] || exit 0
+          mkdir -p data_files/historical_odds
+          cp historical_odds_out/requests.log data_files/historical_odds/requests_${{ github.run_id }}.log || true
+          tar czf odds.tgz -C historical_odds_out .
+          openssl rand -out k.bin 32
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in odds.tgz -out data_files/historical_odds/${{ github.run_id }}.tgz.enc -pass file:k.bin
+          openssl pkeyutl -encrypt -pubin -inkey scripts/backfill_pubkey.pem -pkeyopt rsa_padding_mode:oaep -in k.bin -out data_files/historical_odds/${{ github.run_id }}.key.enc
+          rm -f k.bin odds.tgz
+
+      - name: Commit backfill progress
+        if: always()
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          for f in data_files/historical_backfill_progress.json data_files/historical_odds; do if [ -e "$f" ]; then git add -f "$f"; fi; done
+          git diff --staged --quiet && exit 0
+          git commit -m "chore: historical odds backfill progress [skip ci]"
+          for i in 1 2 3 4; do git pull -q --rebase && git push -q && break; sleep $((i*10)); done
