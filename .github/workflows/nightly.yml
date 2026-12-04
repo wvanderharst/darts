@@ -5,6 +5,10 @@ on:
     # 07:00 UTC — 3 AM Eastern during daylight saving, 2 AM in winter.
     # The only scheduled odds-provider refresh; visitors read saved snapshots.
     - cron: '0 7 * * *'
+  # Pushes to the backfill branch run only the historical backfill (never the odds refresh); a commit message
+  # containing [probe] makes it a two-request probe. The bot's own progress commits carry [skip ci].
+  push:
+    branches: [claude/historical-odds-backfill]
   workflow_dispatch:
     inputs:
       backfill_only:
@@ -21,7 +25,7 @@ permissions:
 
 jobs:
   export:
-    if: ${{ !inputs.backfill_only }}
+    if: ${{ github.event_name != 'push' && !inputs.backfill_only }}
     runs-on: ubuntu-latest
 
     steps:
@@ -119,7 +123,7 @@ jobs:
       - name: Backfill historical odds
         env:
           ODDS_API_IO_KEY: ${{ secrets.ODDS_API_IO_KEY }}
-        run: python scripts/backfill_historical_odds.py ${{ inputs.probe && '--probe' || '' }}
+        run: python scripts/backfill_historical_odds.py ${{ (inputs.probe || contains(github.event.head_commit.message, '[probe]')) && '--probe' || '' }}
 
       - name: Encrypt raw odds
         if: always()
