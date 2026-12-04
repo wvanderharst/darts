@@ -4,9 +4,11 @@ Runs only inside the overnight GitHub Actions workflow (nightly.yml, job `histor
 ODDS_API_IO_KEY secret. The key is never printed: request logs show the path and the other parameters only.
 
 Flow
-1. /v3/historical/events, one month at a time from START to today (sport=darts), paged with limit/skip.
-   Saved to OUT/events/YYYY-MM.json.
-2. /v3/historical/odds per finished event (eventId, bookmakers). Saved to OUT/odds/<eventId>.json.
+0. /v3/leagues?sport=darts once; PDC-tour leagues only (SKIP_LEAGUE drops Modus, WDF, women's, youth, ...).
+1. /v3/historical/events per league and calendar month (the endpoint takes one league and at most 31 days) from
+   START (odds exist from December 2025) to today. Saved to OUT/events/<league>_YYYY-MM.json.
+2. /v3/historical/odds per settled event (eventId, bookmakers, markets=ML). Saved to OUT/odds/<eventId>.json.
+Docs: https://docs.odds-api.io/guides/historical.md (free plans: historical/events and historical/odds).
 
 Raw odds go into OUT; the workflow commits them only encrypted (the repository is public), with the request log
 (no key in it) and PROGRESS, the list of event ids already fetched, so the next run carries on where this one
@@ -109,34 +111,53 @@ def months(start: str):
         d = nxt
 
 
+# Leagues outside the PDC tour (thousands of small events a year would eat the request budget).
+SKIP_LEAGUE = ("modus", "wdf", "women", "ladies", "youth", "junior", "development", "challenge", "lakeside", "bdo",
+               "senior", "nine-dart", "exhibition", "virtual")
+
+
+def darts_leagues(p: dict, probe: bool) -> list[str]:
+    """League slugs for darts (/v3/leagues), PDC tour only; cached in the progress file."""
+    if p.get("leagues"):
+        return p["leagues"]
+    st, body = get("leagues", {"sport": "darts"})
+    (OUT / "events").mkdir(parents=True, exist_ok=True)
+    (OUT / "events" / "leagues.json").write_text(json.dumps(body))
+    if st != 200 or not isinstance(body, list):
+        return []
+    keep = [lg.get("slug") for lg in body if isinstance(lg, dict) and lg.get("slug")
+            and not any(w in (lg.get("slug", "") + " " + lg.get("name", "")).lower() for w in SKIP_LEAGUE)]
+    log(f"{len(body)} darts leagues, {len(keep)} kept: {', '.join(keep)}")
+    p["leagues"] = keep
+    save_progress(p)
+    return keep
+
+
 def fetch_events(p: dict, probe: bool) -> None:
+    """/v3/historical/events per league and calendar month (one league per call, at most 31 days per call)."""
+    leagues = darts_leagues(p, probe)
+    done = set(p["months_done"])
     for a, b, tag in months(START):
         current = tag == datetime.now(timezone.utc).strftime("%Y-%m")
-        if tag in p["months_done"] and not current:
-            continue
-        got, skip, limit = [], 0, 100
-        while True:
-            st, body = get("historical/events", {"sport": "darts", "from": f"{a}T00:00:00Z", "to": f"{b}T00:00:00Z",
-                                                 "limit": limit, "skip": skip})
+        for lg in leagues[:1] if probe else leagues:
+            key = f"{lg}|{tag}"
+            if key in done and not current:
+                continue
+            to = datetime.combine(b, datetime.min.time()) - timedelta(seconds=1)
+            st, body = get("historical/events", {"sport": "darts", "league": lg, "from": f"{a}T00:00:00Z",
+                                                 "to": to.strftime("%Y-%m-%dT%H:%M:%SZ")})
             if st != 200 or not isinstance(body, list):
-                if isinstance(body, dict):
-                    (OUT / "events").mkdir(parents=True, exist_ok=True)
-                    (OUT / "events" / f"{tag}_response.json").write_text(json.dumps(body))
-                return                                  # unknown shape or error: stop and look at the log
-            got += body
-            if probe or len(body) < limit:
-                break
-            skip += limit
-        (OUT / "events").mkdir(parents=True, exist_ok=True)
-        (OUT / "events" / f"{tag}.json").write_text(json.dumps(got))
-        for e in got:
-            eid = str(e.get("id"))
-            p["events"][eid] = {"date": e.get("date"), "status": e.get("status"),
-                                "league": (e.get("league") or {}).get("name") if isinstance(e.get("league"), dict) else e.get("league")}
-        if not current:
-            p["months_done"].append(tag)
-        save_progress(p)
-        log(f"{tag}: {len(got)} events")
+                (OUT / "events").mkdir(parents=True, exist_ok=True)
+                (OUT / "events" / f"{lg}_{tag}_response.json").write_text(json.dumps(body))
+                return                                  # error: stop and look at the log
+            (OUT / "events").mkdir(parents=True, exist_ok=True)
+            (OUT / "events" / f"{lg}_{tag}.json").write_text(json.dumps(body))
+            for e in body:
+                p["events"][str(e.get("id"))] = {"date": e.get("date"), "status": e.get("status"), "league": lg}
+            if not current:
+                p["months_done"].append(key); done.add(key)
+            save_progress(p)
+            log(f"{lg} {tag}: {len(body)} events")
         if probe:
             return
 
@@ -150,7 +171,7 @@ def fetch_odds(p: dict, probe: bool) -> None:
     (OUT / "odds").mkdir(parents=True, exist_ok=True)
     errors = 0
     for eid in todo[:1] if probe else todo:
-        st, body = get("historical/odds", {"eventId": eid, "bookmakers": BOOKMAKERS})
+        st, body = get("historical/odds", {"eventId": eid, "bookmakers": BOOKMAKERS, "markets": "ML"})
         if st == 200:
             (OUT / "odds" / f"{eid}.json").write_text(json.dumps(body))
             p["odds_done"].append(eid); errors = 0
